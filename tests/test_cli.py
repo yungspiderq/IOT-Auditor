@@ -1,5 +1,6 @@
 """Tests for the Typer CLI, including the global --web flag."""
 
+import json
 import sys
 import types
 
@@ -8,6 +9,7 @@ import typer
 from typer.testing import CliRunner
 
 import iot_auditor.cli as cli
+from iot_auditor.models import Device
 
 runner = CliRunner()
 
@@ -76,3 +78,36 @@ def test_launch_web_builds_streamlit_command(monkeypatch):
     assert "8599" in cmd
     assert "true" in cmd
     assert captured["env"]["STREAMLIT_BROWSER_GATHER_USAGE_STATS"] == "false"
+
+
+def test_audit_saves_both_formats_by_default(monkeypatch, tmp_path):
+    async def mock_scan(self, ip, **kwargs):
+        return "test engine", []
+
+    monkeypatch.setenv("IOT_AUDITOR_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli.PortScanner, "scan", mock_scan)
+    monkeypatch.setattr(cli.DeviceDiscoverer, "_resolve_hostname", lambda self, ip: "")
+
+    result = runner.invoke(cli.app, ["audit", "127.0.0.1"])
+
+    assert result.exit_code == 0, result.output
+    directory = tmp_path / "reports" / "audit"
+    json_path, = directory.glob("*.json")
+    assert json.loads(json_path.read_text(encoding="utf-8"))["target_ip"] == "127.0.0.1"
+    assert json_path.with_suffix(".html").is_file()
+
+
+def test_discover_saves_a_device_inventory(monkeypatch, tmp_path):
+    async def mock_discover(self, network, timeout):
+        return [Device(ip="127.0.0.1", vendor="Shelly")]
+
+    monkeypatch.setenv("IOT_AUDITOR_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli.DeviceDiscoverer, "discover", mock_discover)
+
+    result = runner.invoke(cli.app, ["discover", "--network", "127.0.0.0/24"])
+
+    assert result.exit_code == 0, result.output
+    json_path, = (tmp_path / "reports" / "discovery").glob("*.json")
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert payload["network"] == "127.0.0.0/24"
+    assert payload["devices"][0]["vendor"] == "Shelly"

@@ -2,13 +2,11 @@
 
 import asyncio
 import datetime
-import tempfile
-from pathlib import Path
 
 import streamlit as st
 
 from iot_auditor.analyzer import SecurityAnalyzer
-from iot_auditor.discovery import DeviceDiscoverer
+from iot_auditor.discovery import DeviceDiscoverer, advertised_vendor
 from iot_auditor.models import AuditReport, Device
 from iot_auditor.remediation import get_remediations_for_vulnerabilities
 from iot_auditor.reporter import ReportGenerator
@@ -39,14 +37,17 @@ st.sidebar.markdown(
     "Сканирование внешних IP и доменов отклоняется."
 )
 
+reporter = ReportGenerator()
+
 if mode == "🎯 Аудит устройства":
     col1, col2 = st.columns([2, 1])
     with col1:
         target_ip = st.text_input("IP-адрес целевого устройства:", value="127.0.0.1", help="Только приватный IP-адрес RFC 1918")
     with col2:
+        default_preset = f"Стандартный умный дом ({len(SMART_HOME_PORTS)} TCP-портов)"
         port_preset = st.selectbox(
             "Профиль портов:",
-            ["Стандартный умный дом (17 портов)", "Все критические (Telnet, FTP, MQTT, RTSP)", "Пользовательский список"],
+            [default_preset, "Все критические (Telnet, FTP, MQTT, RTSP)", "Пользовательский список"],
         )
 
     custom_ports_str = ""
@@ -61,6 +62,8 @@ if mode == "🎯 Аудит устройства":
     with col_opt3:
         timeout_val = st.slider("Таймаут подключения (сек):", min_value=0.5, max_value=5.0, value=2.0, step=0.5)
 
+    include_udp = st.checkbox("Также проверить порты UDP через Nmap", disabled=force_async)
+
     if st.button("🚀 Запустить аудит безопасности", type="primary"):
         # Validate IP
         try:
@@ -70,15 +73,17 @@ if mode == "🎯 Аудит устройства":
             st.stop()
 
         # Ports selection
-        if port_preset == "Стандартный умный дом (17 портов)":
+        if port_preset == default_preset:
             scan_ports = SMART_HOME_PORTS
         elif port_preset == "Все критические (Telnet, FTP, MQTT, RTSP)":
-            scan_ports = [21, 22, 23, 80, 443, 554, 1883, 1900, 5555]
+            scan_ports = [21, 22, 23, 80, 443, 554, 1883, 5555]
         else:
             try:
-                scan_ports = [int(p.strip()) for p in custom_ports_str.split(",") if p.strip()]
+                scan_ports = list(dict.fromkeys(int(p.strip()) for p in custom_ports_str.split(",")))
+                if not all(1 <= port <= 65535 for port in scan_ports):
+                    raise ValueError
             except ValueError:
-                st.error("Некорректный формат списка портов.")
+                st.error("Укажите порты от 1 до 65535 через запятую.")
                 st.stop()
 
         progress_bar = st.progress(0, text="Инициализация сканирования...")
@@ -88,37 +93,28 @@ if mode == "🎯 Аудит устройства":
 
         progress_bar.progress(25, text=f"Сканирование портов на {target_ip}...")
         engine_name, open_ports = asyncio.run(
-            scanner.scan(target_ip, custom_ports=scan_ports, timeout=timeout_val, force_async=force_async)
+            scanner.scan(target_ip, custom_ports=scan_ports, timeout=timeout_val,
+                         force_async=force_async, include_udp=include_udp and not force_async)
         )
 
         progress_bar.progress(50, text="Анализ протоколов, TLS и HTTP заголовков...")
-        all_vulns = analyzer.analyze_ports(open_ports)
-        tls_results = []
-        http_results = []
-
-        for p in open_ports:
-            if p.port in (443, 8443, 8883) or "ssl" in p.service_name.lower():
-                tls_res, tls_vulns = asyncio.run(analyzer.inspect_tls(target_ip, p.port))
-                tls_results.append(tls_res)
-                all_vulns.extend(tls_vulns)
-
-            if p.port in (80, 8080, 5000, 443, 8443) or "http" in p.service_name.lower():
-                http_res, http_vulns = asyncio.run(analyzer.inspect_http_headers(target_ip, p.port))
-                http_results.append(http_res)
-                all_vulns.extend(http_vulns)
-
-            if check_cve and p.product and p.version:
-                nvd_vulns = asyncio.run(analyzer.query_nvd_cve(p.product, p.version))
-                all_vulns.extend(nvd_vulns)
+        all_vulns, tls_results, http_results = asyncio.run(
+            analyzer.analyze_services(target_ip, open_ports, check_cve=check_cve)
+        )
+        if include_udp and "UDP недоступен" in engine_name:
+            st.warning("Для проверки UDP нужен Nmap с правами на UDP-сканирование.")
 
         progress_bar.progress(85, text="Расчет риска и формирование рекомендаций...")
         risk_score, overall_risk = analyzer.calculate_risk_score(all_vulns)
         remediations = get_remediations_for_vulnerabilities(all_vulns)
 
+        hostname = discoverer._resolve_hostname(target_ip)
         dev_info = Device(
             ip=target_ip,
-            hostname=discoverer._resolve_hostname(target_ip),
-            vendor="Local Gateway / Host" if target_ip.startswith("127.") else "Local IoT Device",
+            hostname=hostname,
+            vendor=advertised_vendor(hostname, []) or (
+                "Local Gateway / Host" if target_ip.startswith("127.") else "Local IoT Device"
+            ),
         )
 
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -167,11 +163,11 @@ if mode == "🎯 Аудит устройства":
         if report.vulnerabilities:
             for v in report.vulnerabilities:
                 sev_icon = "🔴" if v.severity.value in ("CRITICAL", "HIGH") else ("🟡" if v.severity.value == "MEDIUM" else "🔵")
-                with st.expander(f"{sev_icon} [{v.severity.value}] {v.title} (CVSS: {v.cvss_score})"):
+                with st.expander(f"{sev_icon} [{v.severity.value}] {v.title} {f' (CVSS: {v.cvss_score})' if v.cvss_score else ''}"):
                     st.write(f"**ID:** `{v.id}` | **Порт:** `{v.affected_port or 'N/A'}` | **Источник:** `{v.source}`")
                     st.write(v.description)
         else:
-            st.success("Уязвимостей не обнаружено. Сервисы сконфигурированы безопасно.")
+            st.info("В проверенных сервисах совпадений с базой и замечаний не найдено.")
 
         # Remediations
         st.subheader(f"🛠️ Пошаговые рекомендации по защите ({len(report.remediations)})")
@@ -184,22 +180,16 @@ if mode == "🎯 Аудит устройства":
                     st.markdown(f"- {step}")
                 st.markdown("---")
 
-        # HTML Export Download. Use the system temp directory so the dashboard
-        # also works when launched from an arbitrary working directory via pipx.
-        reports_dir = Path(tempfile.gettempdir()) / "localauditor_reports"
-        reports_dir.mkdir(parents=True, exist_ok=True)
-        html_export_path = reports_dir / f"report_{target_ip.replace('.', '_')}.html"
-        rep_gen = ReportGenerator()
-        rep_gen.export_html(report, str(html_export_path))
-        with open(html_export_path, "r", encoding="utf-8") as f:
-            html_content = f.read()
-
-        st.download_button(
-            label="📥 Скачать полный HTML-отчет",
-            data=html_content,
-            file_name=f"audit_report_{target_ip}.html",
-            mime="text/html",
-        )
+        try:
+            json_path, html_path = reporter.save_audit(report)
+            download_html = html_path.read_bytes()
+            download_json = json_path.read_bytes()
+        except OSError as exc:
+            st.error(f"Не удалось сохранить отчёт: {exc}")
+        else:
+            st.caption(f"Отчёты сохранены в {json_path.parent}")
+            st.download_button("Скачать HTML", download_html, html_path.name, "text/html", on_click="ignore")
+            st.download_button("Скачать JSON", download_json, json_path.name, "application/json", on_click="ignore")
 
 else:
     st.subheader("🔎 Обнаружение активных IoT-устройств в локальной сети")
@@ -208,7 +198,7 @@ else:
 
     if st.button("Начать обнаружение устройств", type="primary"):
         try:
-            validate_target_network(subnet_str)
+            subnet_str = str(validate_target_network(subnet_str))
         except SecurityScopeViolationError as e:
             st.error(f"❌ {e}")
             st.stop()
@@ -218,6 +208,15 @@ else:
             devices = asyncio.run(discoverer.discover(subnet_str, timeout=disc_timeout))
 
         st.success(f"Обнаружено устройств: {len(devices)}")
+        try:
+            discovery_path = reporter.save_discovery(devices, subnet_str)
+            st.caption(f"Результаты сохранены в {discovery_path}")
+            st.download_button(
+                "Скачать список устройств", discovery_path.read_bytes(), discovery_path.name,
+                "application/json", on_click="ignore",
+            )
+        except OSError as exc:
+            st.error(f"Не удалось сохранить результаты поиска: {exc}")
         if devices:
             dev_table = [
                 {

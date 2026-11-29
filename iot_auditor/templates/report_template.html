@@ -234,7 +234,7 @@
       <div class="vuln-item {{ v.severity.value }}">
         <div class="vuln-header">
           <div class="vuln-title">{{ v.title }}</div>
-          <span class="badge badge-{{ v.severity.value }}">{{ v.severity.value }} (CVSS {{ v.cvss_score }})</span>
+          <span class="badge badge-{{ v.severity.value }}">{{ v.severity.value }}{% if v.cvss_score %} (CVSS {{ v.cvss_score }}){% endif %}</span>
         </div>
         <div class="vuln-meta">
           ID: {{ v.id }} | Порт: {{ v.affected_port or 'N/A' }} | Источник: {{ v.source }}

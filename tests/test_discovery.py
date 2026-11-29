@@ -9,6 +9,7 @@ from rich.console import Console
 from iot_auditor.discovery import (
     DeviceDiscoverer,
     _scapy_fallback_message,
+    advertised_vendor,
     parse_ip_neigh,
     parse_proc_net_arp,
     parse_windows_arp,
@@ -131,3 +132,12 @@ def test_scapy_warning_is_shown_only_once(monkeypatch):
     asyncio.run(discoverer.discover("192.168.1.0/24", timeout=0.01))
 
     assert output.getvalue().count("npcap.com") == 1
+
+
+def test_curated_mac_vendor_and_mdns_hint():
+    discoverer = DeviceDiscoverer()
+    assert discoverer._lookup_vendor_offline("ec-71-db-00-00-01") == "Reolink"
+    assert discoverer._lookup_vendor_offline("8400.ec00.0001") == "Shelly"
+    assert discoverer._lookup_vendor_offline("86:00:EC:00:00:01") is None
+    assert advertised_vendor("", ["_shelly (living-room)"]) == "Shelly"
+    assert advertised_vendor("", ["_hap (Accessory)"]) is None

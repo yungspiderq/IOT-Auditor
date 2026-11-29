@@ -7,53 +7,30 @@ Features dual-engine architecture:
 
 import asyncio
 import re
-import socket
-from typing import List, Optional, Set, Tuple
+from typing import List, Optional, Tuple
 from rich.console import Console
 
 from iot_auditor.models import PortScanResult
+from iot_auditor.resources import load_catalog
 from iot_auditor.validator import validate_target_ip
 
-# Standard smart home / IoT critical port profile
-SMART_HOME_PORTS = [
-    21,     # FTP
-    22,     # SSH
-    23,     # Telnet
-    53,     # DNS
-    80,     # HTTP Web UI
-    443,    # HTTPS Web UI
-    554,    # RTSP Video Stream
-    1883,   # MQTT Plaintext
-    1900,   # UPnP SSDP
-    5000,   # UPnP / Flask dev / Synology Web
-    5555,   # ADB (Android Debug Bridge on Smart TVs)
-    5683,   # CoAP
-    6668,   # Tuya Local API
-    8080,   # HTTP Alternate
-    8443,   # HTTPS Alternate
-    8883,   # MQTT TLS
-    55443,  # Xiaomi / Yeelight Local Control
-]
+PORT_CATALOG = load_catalog("ports.json")
+TCP_PORTS = {int(port): entry for port, entry in PORT_CATALOG["tcp"].items()}
+UDP_PORTS = {int(port): entry for port, entry in PORT_CATALOG["udp"].items()}
+SMART_HOME_PORTS = sorted(TCP_PORTS)
+PORT_SERVICE_HINTS = {port: entry["service"] for port, entry in TCP_PORTS.items()}
 
-PORT_SERVICE_HINTS = {
-    21: "ftp",
-    22: "ssh",
-    23: "telnet",
-    53: "domain",
-    80: "http",
-    443: "https",
-    554: "rtsp",
-    1883: "mqtt",
-    1900: "upnp",
-    5000: "http/upnp",
-    5555: "adb",
-    5683: "coap",
-    6668: "tuya-local",
-    8080: "http-alt",
-    8443: "https-alt",
-    8883: "mqtt-tls",
-    55443: "yeelight",
-}
+
+def service_checks(result: PortScanResult) -> tuple[bool, bool]:
+    """Return whether to inspect TLS and HTTP for a detected TCP service."""
+    if result.protocol != "tcp" or result.state != "open":
+        return False, False
+    probe = TCP_PORTS.get(result.port, {}).get("probe")
+    service = result.service_name.lower()
+    return (
+        probe in ("tls", "https") or service.startswith(("https", "ssl")),
+        probe in ("http", "https") or service.startswith(("http", "ssl/http")),
+    )
 
 
 class PortScanner:
@@ -66,18 +43,24 @@ class PortScanner:
         """Check if nmap binary is available in PATH and importable."""
         try:
             import nmap  # type: ignore
-            nm = nmap.PortScanner()
+            nmap.PortScanner()
             return True
         except Exception:
             return False
 
-    def scan_with_nmap(self, target_ip: str, ports: List[int]) -> List[PortScanResult]:
-        """Scan target using python-nmap in non-intrusive TCP connect mode."""
+    def scan_with_nmap(
+        self, target_ip: str, ports: List[int], *, udp: bool = False
+    ) -> List[PortScanResult]:
+        """Check TCP reachability and optionally the curated UDP profile."""
         import nmap  # type: ignore
 
+        validate_target_ip(target_ip)
         nm = nmap.PortScanner()
         port_arg = ",".join(str(p) for p in ports)
         args = "-sT -sV --version-light -T4"
+        if udp:
+            port_arg = ",".join(str(p) for p in sorted(UDP_PORTS))
+            args = "-sU -n --max-retries 1 --host-timeout 30s"
 
         nm.scan(hosts=target_ip, ports=port_arg, arguments=args)
         results: List[PortScanResult] = []
@@ -95,7 +78,12 @@ class PortScanner:
                 port_info = host_data[proto][port]
                 state = port_info.get("state", "closed")
                 if state == "open":
-                    name = port_info.get("name", "") or PORT_SERVICE_HINTS.get(port, "unknown")
+                    name = port_info.get("name", "")
+                    profile = UDP_PORTS if proto == "udp" else TCP_PORTS
+                    if not name or name == "unknown":
+                        name = profile.get(port, {}).get("service", "unknown")
+                    if port_info.get("tunnel") == "ssl" and not name.startswith(("ssl/", "https")):
+                        name = f"ssl/{name}"
                     product = port_info.get("product", "")
                     version = port_info.get("version", "")
                     extrainfo = port_info.get("extrainfo", "")
@@ -141,51 +129,35 @@ class PortScanner:
                 elif "vsftpd" in raw_banner.lower():
                     product = "vsftpd"
                 return banner, product, version
-        except (asyncio.TimeoutError, Exception):
+        except (asyncio.TimeoutError, OSError):
             pass
 
-        # 2. HTTP Probing (for web ports)
-        if port in (80, 8080, 5000, 443, 8443):
-            try:
-                probe = (
-                    f"HEAD / HTTP/1.0\r\n"
-                    f"Host: {ip}\r\n"
-                    f"User-Agent: IoT-Auditor-Defensive/1.0\r\n"
-                    f"Connection: close\r\n\r\n"
-                )
-                writer.write(probe.encode("ascii"))
-                await writer.drain()
-                data = await asyncio.wait_for(reader.read(2048), timeout=1.5)
-                resp = data.decode("utf-8", errors="replace")
-                for line in resp.splitlines():
-                    if line.lower().startswith("server:"):
-                        banner = line.split(":", 1)[1].strip()
-                        product = banner
-                        break
-                return banner, product, version
-            except Exception:
-                pass
+        probe_kind = TCP_PORTS.get(port, {}).get("probe")
+        if probe_kind == "http":
+            probe = f"HEAD / HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n"
+        elif probe_kind == "rtsp":
+            probe = f"OPTIONS rtsp://{ip}:{port} RTSP/1.0\r\nCSeq: 1\r\n\r\n"
+        else:
+            return banner, product, version
 
-        # 3. RTSP Probing
-        if port == 554:
-            try:
-                probe = (
-                    f"OPTIONS rtsp://{ip}:554 RTSP/1.0\r\n"
-                    f"CSeq: 1\r\n"
-                    f"User-Agent: IoT-Auditor-Defensive/1.0\r\n\r\n"
-                )
-                writer.write(probe.encode("ascii"))
-                await writer.drain()
-                data = await asyncio.wait_for(reader.read(2048), timeout=1.5)
-                resp = data.decode("utf-8", errors="replace")
-                for line in resp.splitlines():
-                    if line.lower().startswith("server:"):
-                        banner = line.split(":", 1)[1].strip()
-                        product = banner
-                        break
+        try:
+            writer.write(probe.encode("ascii"))
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(2048), timeout=1.5)
+            response = data.decode("utf-8", errors="replace")
+            expected = "HTTP/" if probe_kind == "http" else "RTSP/"
+            if not response.startswith(expected):
                 return banner, product, version
-            except Exception:
-                pass
+            for line in response.split("\r\n\r\n", 1)[0].splitlines():
+                if line.lower().startswith("server:"):
+                    banner = line.split(":", 1)[1].strip()
+                    product = banner
+                    match = re.fullmatch(r"([\w-]+)/([\w.+~-]+)(?:\s.*)?", banner)
+                    if match:
+                        product, version = match.groups()
+                    break
+        except (asyncio.TimeoutError, OSError):
+            pass
 
         return banner, product, version
 
@@ -239,19 +211,31 @@ class PortScanner:
         custom_ports: Optional[List[int]] = None,
         timeout: float = 2.0,
         force_async: bool = False,
+        include_udp: bool = False,
     ) -> Tuple[str, List[PortScanResult]]:
         """Run port scan using Nmap or Fallback engine."""
         validate_target_ip(target_ip)
         ports = custom_ports if custom_ports else SMART_HOME_PORTS
+        if any(not 1 <= port <= 65535 for port in ports):
+            raise ValueError("Порты должны быть в диапазоне 1–65535.")
 
         if not force_async and self._is_nmap_available():
             try:
                 self.console.print("[dim cyan]Использование сканирующего движка Nmap (-sT -sV)...[/dim cyan]")
                 results = await asyncio.to_thread(self.scan_with_nmap, target_ip, ports)
-                return "Nmap (sT/sV)", results
             except Exception as e:
                 self.console.print(f"[yellow]⚠️ Nmap завершился с ошибкой ({e}). Переключение на встроенный AsyncIO-сканер...[/yellow]")
+            else:
+                if include_udp:
+                    try:
+                        udp_results = await asyncio.to_thread(self.scan_with_nmap, target_ip, ports, udp=True)
+                        return "Nmap (TCP + UDP)", results + udp_results
+                    except Exception:
+                        self.console.print("[yellow]UDP-проверка недоступна. Проверьте права запуска Nmap.[/yellow]")
+                        return "Nmap (TCP, UDP недоступен)", results
+                return "Nmap (sT/sV)", results
 
         self.console.print("[dim cyan]Использование встроенного асинхронного TCP-сканера (AsyncIO + Socket)...[/dim cyan]")
         results = await self.scan_asyncio(target_ip, ports, timeout=timeout)
-        return "AsyncIO Fallback Engine", results
+        engine = "AsyncIO (TCP, UDP недоступен)" if include_udp else "AsyncIO Fallback Engine"
+        return engine, results

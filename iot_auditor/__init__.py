@@ -3,7 +3,7 @@
 Modular defensive security auditor for smart home / IoT devices in local networks.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __app_name__ = "localauditor"
 
 from iot_auditor.models import (

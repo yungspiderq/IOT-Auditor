@@ -38,7 +38,10 @@ iot_auditor/
 │   ├── validator.py          # проверка RFC 1918 / Loopback
 │   ├── web_app.py            # Streamlit-дашборд
 │   ├── data/
-│   │   └── knowledge_base.json
+│   │   ├── ports.json          # профили TCP и UDP со ссылками на источники
+│   │   ├── device_vendors.json # IEEE OUI и признаки mDNS
+│   │   ├── knowledge_base.json # риски портов, сигнатуры и диапазоны версий CVE
+│   │   └── remediations.json   # рекомендации по защите
 │   └── templates/
 │       └── report_template.html
 ├── tests/                    # pytest
@@ -150,7 +153,7 @@ localauditor --version
 
 ### 1. Поиск устройств в локальной сети (`discover`)
 
-Обнаруживает активные устройства, определяет MAC-адреса, производителей (Espressif, Xiaomi, TP-Link, Tuya и др.) и mDNS-сервисы (HomeKit, Matter, Google Cast, ESPHome):
+Обнаруживает активные устройства, определяет MAC-адреса и ищет производителя в локальном справочнике из 45 групп IEEE OUI. В него входят Aqara, Arlo, AXIS, Blink, Dahua, Ecobee, Hikvision, Nanoleaf, Reolink, Ring, Roku, Shelly, Sonos и Wyze. Программа также показывает службы mDNS, включая HomeKit, Matter, Google Cast и ESPHome. MAC-префикс указывает на зарегистрировавшую его организацию, которой может быть производитель сетевого модуля. Название из mDNS и имени узла помечается как сетевой признак.
 
 ```bash
 localauditor discover --network 192.168.1.0/24
@@ -167,7 +170,15 @@ localauditor discover --network 192.168.1.0/24
 localauditor audit 192.168.1.50
 ```
 
-Экспорт в HTML и JSON:
+Профиль по умолчанию содержит 51 TCP-порт. Он охватывает сетевые папки и принтеры, удалённое администрирование, камеры, брокеры, хабы и панели управления. Номера портов можно задать через `--ports 443,8123,8581`. Для проверки отдельного профиля из 18 UDP-портов добавьте `--udp` или включите соответствующую опцию в веб-интерфейсе. Нужен Nmap с правами на UDP-сканирование. В отчёт попадают UDP-порты, которые Nmap обозначил как открытые. Отсутствие порта в отчёте может означать, что служба не ответила.
+
+```bash
+localauditor audit 192.168.1.50 --udp
+```
+
+Порт даёт подсказку о возможной службе и её настройках. Локальная проверка CVE сравнивает обнаруженный продукт и версию с диапазонами из бюллетеней. Для совпадений проверьте платформу и исправления в прошивке.
+
+Дополнительные копии HTML и JSON по указанным путям:
 ```bash
 localauditor audit 192.168.1.50 --html report.html --json report.json
 ```
@@ -187,6 +198,12 @@ localauditor audit 192.168.1.50 --force-async
 ```bash
 python -m iot_auditor --help
 ```
+
+### 3. Каталоги и результаты
+
+CLI и веб-интерфейс автоматически сохраняют каждый аудит в HTML и JSON в `iot_auditor/data/reports/audit/`. Результаты поиска устройств сохраняются в JSON в `iot_auditor/data/reports/discovery/`, а кэш поиска производителей находится в `iot_auditor/data/cache/`.
+
+При запуске из исходников используется `iot_auditor/data/` внутри проекта. После установки через pip или pipx файлы по умолчанию записываются в `%LOCALAPPDATA%\iot_auditor\data` на Windows и в `${XDG_DATA_HOME:-~/.local/share}/iot_auditor/data` на Linux. Переменная среды `IOT_AUDITOR_DATA_DIR` задаёт другой каталог для отчётов и кэша. Исходные справочники входят в пакет.
 
 ---
 

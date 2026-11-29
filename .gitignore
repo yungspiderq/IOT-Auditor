@@ -20,7 +20,9 @@ dist/
 reports/
 *.html
 *.json
-!iot_auditor/data/knowledge_base.json
+!iot_auditor/data/*.json
+iot_auditor/data/reports/
+iot_auditor/data/cache/
 !iot_auditor/templates/report_template.html
 
 # IDE & OS files

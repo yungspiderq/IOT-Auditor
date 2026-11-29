@@ -19,43 +19,36 @@ from typing import Dict, List, Optional, Tuple
 from rich.console import Console
 
 from iot_auditor.models import Device
+from iot_auditor.resources import load_catalog, runtime_data_dir
 from iot_auditor.validator import is_allowed_ip, validate_target_network
 
-# Offline OUI cache for popular smart home and IoT hardware vendors
+VENDOR_CATALOG = load_catalog("device_vendors.json")
 OFFLINE_MAC_VENDORS = {
-    "00:17:88": "Philips Lighting (Hue)",
-    "EC:B5:FA": "Philips Hue Bridge",
-    "24:0A:C4": "Espressif Inc (ESP32/ESP8266)",
-    "30:AE:A4": "Espressif Inc (ESP32)",
-    "84:F3:EB": "Espressif Inc (ESP8266)",
-    "D8:BF:C0": "Espressif Inc (ESP32)",
-    "A4:CF:12": "Espressif Inc (ESP8266)",
-    "50:02:91": "Tuya Smart Inc.",
-    "D8:1F:12": "Tuya Smart Inc.",
-    "10:D5:61": "Tuya Smart Inc.",
-    "7C:49:EB": "Xiaomi Communications",
-    "64:09:80": "Xiaomi Communications",
-    "04:CF:8C": "Xiaomi Communications",
-    "50:C7:BF": "TP-Link Corporation",
-    "70:4F:57": "TP-Link Corporation",
-    "B8:27:EB": "Raspberry Pi Foundation",
-    "DC:A6:32": "Raspberry Pi Foundation",
-    "E4:5F:01": "Raspberry Pi Foundation",
-    "28:CD:C1": "Raspberry Pi Trading",
-    "00:04:20": "Slim Devices (Logitech)",
-    "00:1E:C0": "Microchip Technology",
-    "00:0C:43": "Ralink Technology",
-    "F4:F5:DB": "Google Home / Nest",
-    "3C:5A:37": "Google Home / Nest",
-    "B4:E6:2D": "Amazon Technologies (Echo)",
-    "FC:65:DE": "Amazon Technologies (Echo/Ring)",
-    "44:65:0D": "Amazon Technologies (Fire TV)",
-    "00:24:E4": "Withings Smart Devices",
-    "BC:DD:C2": "Sonoff (Itead)",
-    "A4:C1:38": "Telink Semiconductor (BLE/Zigbee Hub)",
-    "AC:CF:23": "Hi-Flying Technology (Smart Plug)",
-    "00:11:32": "Synology Inc.",
+    prefix: vendor
+    for vendor, prefixes in VENDOR_CATALOG["vendors"].items()
+    for prefix in prefixes
 }
+MDNS_SERVICES = {
+    f"{service}._{metadata.get('transport', 'tcp')}.local.": metadata.get("vendor")
+    for service, metadata in VENDOR_CATALOG["mdns_services"].items()
+}
+
+
+def advertised_vendor(hostname: str, services: List[str]) -> Optional[str]:
+    """Identify a likely device vendor from published discovery records."""
+    host_label = hostname.split(".", 1)[0].casefold()
+    for prefix, vendor in VENDOR_CATALOG["hostname_prefixes"].items():
+        if host_label.startswith(prefix) and "-" in host_label:
+            return vendor
+    service_vendors = {
+        vendor
+        for service in services
+        for service_type, vendor in MDNS_SERVICES.items()
+        if vendor and service.split(" ", 1)[0] == service_type.split(".", 1)[0]
+    }
+    if len(service_vendors) == 1:
+        return service_vendors.pop()
+    return None
 
 
 def _is_usable_mac(mac: str) -> bool:
@@ -166,13 +159,20 @@ class DeviceDiscoverer:
 
     def _lookup_vendor_offline(self, mac: str) -> Optional[str]:
         """Lookup vendor using built-in offline OUI dictionary."""
-        clean_mac = mac.upper().replace("-", ":")
-        prefix = ":".join(clean_mac.split(":")[:3])
+        clean_mac = re.sub(r"[:.\-]", "", mac).upper()
+        if not re.fullmatch(r"[0-9A-F]{12}", clean_mac):
+            return None
+        if int(clean_mac[:2], 16) & 3:
+            return None  # Locally administered and multicast MACs have no IEEE OUI.
+        prefix = ":".join(clean_mac[i:i + 2] for i in (0, 2, 4))
         return OFFLINE_MAC_VENDORS.get(prefix)
 
     async def get_vendor(self, mac: str) -> str:
         """Resolve device vendor name using offline table with online library fallback."""
-        if not mac or mac == "00:00:00:00:00:00":
+        normalized = re.sub(r"[:.\-]", "", mac)
+        if not re.fullmatch(r"[0-9a-fA-F]{12}", normalized) or int(normalized, 16) == 0:
+            return "Unknown"
+        if int(normalized[:2], 16) & 3:
             return "Unknown"
 
         # 1. Fast local cache lookup
@@ -182,8 +182,12 @@ class DeviceDiscoverer:
 
         # 2. mac-vendor-lookup library
         try:
-            from mac_vendor_lookup import AsyncMacLookup
+            from mac_vendor_lookup import AsyncMacLookup, BaseMacLookup
             if self._mac_lookup is None:
+                cache_dir = runtime_data_dir() / "cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_file = (cache_dir / "mac-vendors.txt").as_posix()
+                BaseMacLookup.cache_path = AsyncMacLookup.cache_path = cache_file
                 self._mac_lookup = AsyncMacLookup()
             vendor = await self._mac_lookup.lookup(mac)
             return vendor
@@ -291,34 +295,21 @@ class DeviceDiscoverer:
 
         services_by_ip: Dict[str, List[str]] = {}
 
-        service_types = [
-            "_http._tcp.local.",
-            "_hap._tcp.local.",       # Apple HomeKit
-            "_googlecast._tcp.local.", # Google Cast / Nest
-            "_matter._tcp.local.",     # Matter protocol
-            "_matterc._tcp.local.",
-            "_esphomelib._tcp.local.", # ESPHome
-            "_airplay._tcp.local.",
-            "_sonos._tcp.local.",
-            "_spotify-connect._tcp.local.",
-            "_ipp._tcp.local.",        # Network printers
-        ]
-
         def on_service_state_change(zeroconf: Zeroconf, service_type: str, name: str, state_change: ServiceStateChange) -> None:
             if state_change is ServiceStateChange.Added:
                 info = zeroconf.get_service_info(service_type, name)
                 if info and info.parsed_scoped_addresses():
+                    instance = name.removesuffix(f".{service_type}")
+                    label = f"{service_type.split('.', 1)[0]} ({instance})"
                     for addr in info.parsed_scoped_addresses():
                         if is_allowed_ip(addr):
-                            clean_svc = service_type.strip(".").replace("._tcp.local", "")
-                            if addr not in services_by_ip:
-                                services_by_ip[addr] = []
-                            if clean_svc not in services_by_ip[addr]:
-                                services_by_ip[addr].append(f"{clean_svc} ({name.split('.')[0]})")
+                            entries = services_by_ip.setdefault(addr, [])
+                            if label not in entries:
+                                entries.append(label)
 
         zc = Zeroconf()
         try:
-            _ = ServiceBrowser(zc, service_types, handlers=[on_service_state_change])
+            _ = ServiceBrowser(zc, list(MDNS_SERVICES), handlers=[on_service_state_change])
             await asyncio.sleep(timeout)
         finally:
             zc.close()
@@ -371,7 +362,10 @@ class DeviceDiscoverer:
         # 3. Vendor resolution
         results: List[Device] = list(devices_map.values())
         for dev in results:
-            if dev.mac and dev.vendor in ("Unknown", "Resolving..."):
+            hint = advertised_vendor(dev.hostname, dev.mdns_services)
+            if hint:
+                dev.vendor = f"{hint} (mDNS/имя узла)"
+            elif dev.mac and dev.vendor in ("Unknown", "Resolving..."):
                 dev.vendor = await self.get_vendor(dev.mac)
 
         # Sort devices by IP address

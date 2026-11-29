@@ -13,6 +13,7 @@ import asyncio
 import datetime
 import json
 import os
+import re
 import ssl
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,6 +31,16 @@ from iot_auditor.models import (
     Vulnerability,
 )
 from iot_auditor.resources import data_path
+from iot_auditor.scanner import service_checks
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    """Compare upstream numeric releases, including OpenSSH portable releases."""
+    match = re.fullmatch(r"(\d{1,5}(?:\.\d{1,5}){1,2})(?:p\d{1,4})?(?:[-+][\w.+~-]+)?", value.strip())
+    if not match:
+        return ()
+    parts = tuple(map(int, match.group(1).split(".")))
+    return parts + (0,) * (3 - len(parts))
 
 
 def load_knowledge_base() -> Dict[str, Any]:
@@ -70,42 +81,90 @@ class SecurityAnalyzer:
         signatures = self.kb.get("service_signatures", [])
 
         for p in ports:
-            port_str = str(p.port)
+            if p.state != "open":
+                continue
+            protocol = p.protocol.lower()
+            port_str = str(p.port) if protocol == "tcp" else f"{protocol}/{p.port}"
             # 1. Match Risky Port
             if port_str in risky_ports:
                 meta = risky_ports[port_str]
                 vulns.append(
                     Vulnerability(
-                        id=f"IOT-PORT-{p.port}",
+                        id=f"IOT-PORT-{port_str}",
                         title=meta.get("title", f"Открытый рискованный порт {p.port}"),
                         description=meta.get("description", ""),
                         severity=RiskLevel(meta.get("severity", "MEDIUM")),
-                        cvss_score=float(meta.get("cvss", 5.0)),
-                        source="local_kb",
+                        cvss_score=float(meta.get("cvss", 0.0)),
+                        source="port_profile",
                         affected_port=p.port,
                         remediation_id=meta.get("remediation_id"),
                     )
                 )
 
             # 2. Match Service Signatures in Banners
-            combined_banner = f"{p.service_name} {p.product} {p.version} {p.banner} {p.extra_info}".lower()
+            combined_banner = f"{p.product} {p.banner} {p.extra_info}".lower()
             for sig in signatures:
                 pattern = sig.get("pattern", "").lower()
-                if pattern and pattern in combined_banner:
+                if pattern and re.search(rf"(?<!\w){re.escape(pattern)}(?!\w)", combined_banner):
                     vulns.append(
                         Vulnerability(
                             id=f"IOT-SIG-{pattern.upper()}-{p.port}",
                             title=sig.get("title", f"Обнаружен сервис {pattern}"),
                             description=f"{sig.get('description', '')} (Обнаружено в баннере порта {p.port}: '{p.banner or p.product}').",
                             severity=RiskLevel(sig.get("severity", "MEDIUM")),
-                            cvss_score=float(sig.get("cvss", 5.0)),
+                            cvss_score=float(sig.get("cvss", 0.0)),
                             source="local_kb",
                             affected_port=p.port,
-                            remediation_id=f"REM-SIG-{pattern.upper()}",
                         )
                     )
 
+            product = p.product.strip().casefold()
+            version = _version_tuple(p.version)
+            if not product or not version:
+                continue
+            for advisory in self.kb.get("advisories", []):
+                if product != advisory["product"].casefold():
+                    continue
+                if any(_version_tuple(rule["min"]) <= version < _version_tuple(rule["before"])
+                       for rule in advisory["ranges"]):
+                    cve_id = advisory["id"]
+                    vulns.append(Vulnerability(
+                        id=cve_id,
+                        title=f"Возможное совпадение {cve_id} · {p.product} {p.version}",
+                        description=f"{advisory['description']} Бюллетень {advisory['reference']}",
+                        severity=RiskLevel(advisory["severity"]),
+                        cvss_score=advisory["cvss"],
+                        source="local_advisory",
+                        affected_port=p.port,
+                        remediation_id="REM-PATCH-FIRMWARE",
+                    ))
+
         return vulns
+
+    async def analyze_services(
+        self, target_ip: str, ports: List[PortScanResult], check_cve: bool = False
+    ) -> tuple[List[Vulnerability], List[TLSCheckResult], List[HTTPHeaderCheck]]:
+        """Apply the same service checks in the CLI and the web dashboard."""
+        vulnerabilities = self.analyze_ports(ports)
+        tls_results: List[TLSCheckResult] = []
+        http_results: List[HTTPHeaderCheck] = []
+        for port in ports:
+            inspect_tls, inspect_http = service_checks(port)
+            if inspect_tls:
+                tls, findings = await self.inspect_tls(target_ip, port.port)
+                tls_results.append(tls)
+                vulnerabilities.extend(findings)
+            if inspect_http:
+                http, findings = await self.inspect_http_headers(target_ip, port.port, use_tls=inspect_tls)
+                http_results.append(http)
+                vulnerabilities.extend(findings)
+            if check_cve and port.state == "open" and port.product and port.version:
+                findings = await self.query_nvd_cve(port.product, port.version)
+                for finding in findings:
+                    if any(v.id == finding.id and v.affected_port == port.port for v in vulnerabilities):
+                        continue
+                    vulnerabilities.append(finding.model_copy(update={"affected_port": port.port}))
+        return vulnerabilities, tls_results, http_results
 
     async def inspect_tls(self, target_ip: str, port: int, timeout: float = 3.0) -> Tuple[TLSCheckResult, List[Vulnerability]]:
         """Inspect SSL/TLS certificate and cipher configuration."""
@@ -202,9 +261,11 @@ class SecurityAnalyzer:
 
         return result, vulns
 
-    async def inspect_http_headers(self, target_ip: str, port: int) -> Tuple[HTTPHeaderCheck, List[Vulnerability]]:
+    async def inspect_http_headers(
+        self, target_ip: str, port: int, *, use_tls: Optional[bool] = None
+    ) -> Tuple[HTTPHeaderCheck, List[Vulnerability]]:
         """Inspect HTTP/HTTPS response headers for security best practices."""
-        is_ssl = port in (443, 8443)
+        is_ssl = port in (443, 8443) if use_tls is None else use_tls
         scheme = "https" if is_ssl else "http"
         url = f"{scheme}://{target_ip}:{port}/"
         check = HTTPHeaderCheck(port=port, url=url)
@@ -216,7 +277,7 @@ class SecurityAnalyzer:
         }
 
         try:
-            async with httpx.AsyncClient(verify=False, timeout=3.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(verify=False, timeout=3.0, trust_env=False) as client:
                 resp = await client.get(url, headers=headers)
                 check.status_code = resp.status_code
                 check.server_header = resp.headers.get("Server", "")
@@ -322,7 +383,7 @@ class SecurityAnalyzer:
                         cves.append(
                             Vulnerability(
                                 id=cve_id,
-                                title=f"Публичная уязвимость {cve_id} ({product} {version})",
+                                title=f"Результат поиска NVD {cve_id} ({product} {version})",
                                 description=desc_text[:300] + ("..." if len(desc_text) > 300 else ""),
                                 severity=sev,
                                 cvss_score=score,

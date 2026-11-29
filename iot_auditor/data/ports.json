@@ -1,0 +1,322 @@
+{
+  "sources": {
+    "iana": "https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.xhtml",
+    "android": "https://developer.android.com/tools/adb",
+    "coap_tcp": "https://www.rfc-editor.org/rfc/rfc8323.html",
+    "dahua": "https://dahuawiki.com/NVR/Port_Information",
+    "esphome": "https://esphome.io/components/api/",
+    "home_assistant": "https://www.home-assistant.io/integrations/http/",
+    "hikvision": "https://supportusa.hikvision.com/support/solutions/articles/17000128725-what-port-forwards-are-required-for-direct-ip-remote-access/",
+    "reolink": "https://support.reolink.com/articles/360003544134-How-to-Forward-Ports-on-Router-Interface-for-Reolink-Products/",
+    "synology": "https://kb.synology.com/en-us/DSM/tutorial/What_network_ports_are_used_by_Synology_services",
+    "tuya": "https://developer.tuya.com/en/docs/iot/LAN-protocol?id=Kbhg6x3li2tqa",
+    "yeelight": "https://www.yeelight.com/download/Yeelight_Inter-Operation_Spec.pdf",
+    "node_red": "https://nodered.org/docs/user-guide/runtime/configuration",
+    "matter": "https://developers.home.google.com/matter/primer/commissionable-and-operational-discovery",
+    "tr069": "https://www.broadband-forum.org/pdfs/tr-069-1-6-0.pdf",
+    "onvif": "https://www.onvif.org/specs/core/ONVIF-Core-Specification.pdf",
+    "unifi": "https://help.ui.com/hc/en-us/articles/218506997-Required-Ports-Reference",
+    "kasa": "https://github.com/python-kasa/python-kasa/blob/master/docs/source/topics.md",
+    "homebridge": "https://github.com/homebridge/homebridge-raspbian-image/wiki",
+    "sonos": "https://support.sonos.com/en/article/configure-your-firewall-to-work-with-sonos"
+  },
+  "tcp": {
+    "21": {
+      "service": "ftp",
+      "source": "iana"
+    },
+    "22": {
+      "service": "ssh",
+      "source": "iana"
+    },
+    "23": {
+      "service": "telnet",
+      "source": "iana"
+    },
+    "53": {
+      "service": "domain",
+      "source": "iana"
+    },
+    "80": {
+      "service": "http",
+      "source": "iana",
+      "probe": "http"
+    },
+    "111": {
+      "service": "rpcbind",
+      "source": "iana"
+    },
+    "139": {
+      "service": "netbios-ssn",
+      "source": "iana"
+    },
+    "443": {
+      "service": "https",
+      "source": "iana",
+      "probe": "https"
+    },
+    "445": {
+      "service": "smb",
+      "source": "iana"
+    },
+    "515": {
+      "service": "printer",
+      "source": "iana"
+    },
+    "548": {
+      "service": "afp",
+      "source": "iana"
+    },
+    "554": {
+      "service": "rtsp",
+      "source": "iana",
+      "probe": "rtsp"
+    },
+    "631": {
+      "service": "ipp",
+      "source": "iana",
+      "probe": "http"
+    },
+    "853": {
+      "service": "dot",
+      "source": "iana",
+      "probe": "tls"
+    },
+    "873": {
+      "service": "rsync",
+      "source": "iana"
+    },
+    "990": {
+      "service": "ftps",
+      "source": "iana",
+      "probe": "tls"
+    },
+    "1400": {
+      "service": "sonos-control",
+      "source": "sonos"
+    },
+    "1880": {
+      "service": "http-node-red",
+      "source": "node_red",
+      "probe": "http"
+    },
+    "1883": {
+      "service": "mqtt",
+      "source": "iana"
+    },
+    "1935": {
+      "service": "rtmp",
+      "source": "reolink"
+    },
+    "2049": {
+      "service": "nfs",
+      "source": "iana"
+    },
+    "2375": {
+      "service": "docker",
+      "source": "iana"
+    },
+    "2376": {
+      "service": "docker-tls",
+      "source": "iana",
+      "probe": "tls"
+    },
+    "2869": {
+      "service": "icslap",
+      "source": "iana"
+    },
+    "3389": {
+      "service": "rdp",
+      "source": "iana"
+    },
+    "5000": {
+      "service": "http/upnp",
+      "source": "synology",
+      "probe": "http"
+    },
+    "5001": {
+      "service": "https-dsm",
+      "source": "synology",
+      "probe": "https"
+    },
+    "5357": {
+      "service": "wsdapi",
+      "source": "synology"
+    },
+    "5555": {
+      "service": "adb",
+      "source": "android"
+    },
+    "5683": {
+      "service": "coap",
+      "source": "coap_tcp"
+    },
+    "5684": {
+      "service": "coaps",
+      "source": "coap_tcp",
+      "probe": "tls"
+    },
+    "5900": {
+      "service": "vnc",
+      "source": "iana"
+    },
+    "5985": {
+      "service": "winrm",
+      "source": "iana"
+    },
+    "6053": {
+      "service": "esphome",
+      "source": "esphome"
+    },
+    "6379": {
+      "service": "redis",
+      "source": "iana"
+    },
+    "6668": {
+      "service": "tuya-local",
+      "source": "tuya"
+    },
+    "7547": {
+      "service": "cwmp",
+      "source": "tr069"
+    },
+    "8000": {
+      "service": "http-alt/hikvision",
+      "source": "hikvision"
+    },
+    "8008": {
+      "service": "http-alt",
+      "source": "iana",
+      "probe": "http"
+    },
+    "8009": {
+      "service": "ajp",
+      "source": "iana"
+    },
+    "8080": {
+      "service": "http-alt",
+      "source": "iana",
+      "probe": "http"
+    },
+    "8123": {
+      "service": "http-home-assistant",
+      "source": "home_assistant",
+      "probe": "http"
+    },
+    "8443": {
+      "service": "https-alt",
+      "source": "iana",
+      "probe": "https"
+    },
+    "8581": {
+      "service": "http-homebridge",
+      "source": "homebridge",
+      "probe": "http"
+    },
+    "8843": {
+      "service": "https-unifi-portal",
+      "source": "unifi",
+      "probe": "https"
+    },
+    "8883": {
+      "service": "mqtt-tls",
+      "source": "iana",
+      "probe": "tls"
+    },
+    "9000": {
+      "service": "reolink-media",
+      "source": "reolink"
+    },
+    "9100": {
+      "service": "jetdirect",
+      "source": "iana"
+    },
+    "10554": {
+      "service": "rtsp-alt",
+      "source": "hikvision",
+      "probe": "rtsp"
+    },
+    "37777": {
+      "service": "dahua-local",
+      "source": "dahua"
+    },
+    "55443": {
+      "service": "yeelight",
+      "source": "yeelight"
+    }
+  },
+  "udp": {
+    "53": {
+      "service": "domain",
+      "source": "iana"
+    },
+    "67": {
+      "service": "dhcp",
+      "source": "iana"
+    },
+    "69": {
+      "service": "tftp",
+      "source": "iana"
+    },
+    "123": {
+      "service": "ntp",
+      "source": "iana"
+    },
+    "137": {
+      "service": "netbios-ns",
+      "source": "iana"
+    },
+    "161": {
+      "service": "snmp",
+      "source": "iana"
+    },
+    "1900": {
+      "service": "ssdp",
+      "source": "iana"
+    },
+    "3478": {
+      "service": "stun",
+      "source": "unifi"
+    },
+    "3702": {
+      "service": "ws-discovery",
+      "source": "onvif"
+    },
+    "5353": {
+      "service": "mdns",
+      "source": "iana"
+    },
+    "5355": {
+      "service": "llmnr",
+      "source": "iana"
+    },
+    "5540": {
+      "service": "matter",
+      "source": "matter"
+    },
+    "5683": {
+      "service": "coap",
+      "source": "iana"
+    },
+    "5684": {
+      "service": "coaps",
+      "source": "iana"
+    },
+    "9999": {
+      "service": "kasa-discovery",
+      "source": "kasa"
+    },
+    "10001": {
+      "service": "unifi-discovery",
+      "source": "unifi"
+    },
+    "20002": {
+      "service": "tapo-discovery",
+      "source": "kasa"
+    },
+    "37778": {
+      "service": "dahua-local",
+      "source": "dahua"
+    }
+  }
+}

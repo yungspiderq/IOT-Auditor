@@ -3,7 +3,7 @@
 import asyncio
 import pytest
 from unittest.mock import MagicMock
-from iot_auditor.scanner import PortScanner
+from iot_auditor.scanner import SMART_HOME_PORTS, PortScanner
 from iot_auditor.validator import SecurityScopeViolationError
 
 
@@ -89,3 +89,23 @@ def test_nmap_parser_mock(monkeypatch):
     assert 80 in ports_found
     assert ports_found[80].product == "lighttpd"
     assert ports_found[23].product == "BusyBox"
+
+
+def test_nmap_udp_profile_and_open_state(monkeypatch):
+    assert {445, 6053, 8123, 8581, 37777} <= set(SMART_HOME_PORTS)
+    assert 1900 not in SMART_HOME_PORTS
+
+    instance = MagicMock()
+    instance.all_hosts.return_value = ["127.0.0.1"]
+    instance.__getitem__.return_value = {"udp": {
+        161: {"state": "open|filtered", "name": "snmp"},
+        1900: {"state": "open", "name": ""},
+    }}
+    monkeypatch.setattr("nmap.PortScanner", lambda: instance)
+    results = PortScanner().scan_with_nmap("127.0.0.1", [80], udp=True)
+
+    options = instance.scan.call_args.kwargs
+    assert "-sU" in options["arguments"]
+    assert "1900" in options["ports"].split(",")
+    assert "80" not in options["ports"].split(",")
+    assert [(p.port, p.protocol, p.service_name) for p in results] == [(1900, "udp", "ssdp")]

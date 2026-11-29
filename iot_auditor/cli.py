@@ -12,7 +12,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from iot_auditor import __app_name__, __version__
 from iot_auditor.analyzer import SecurityAnalyzer
-from iot_auditor.discovery import DeviceDiscoverer
+from iot_auditor.discovery import DeviceDiscoverer, advertised_vendor
 from iot_auditor.models import AuditReport, Device
 from iot_auditor.remediation import get_remediations_for_vulnerabilities
 from iot_auditor.reporter import ReportGenerator, setup_console
@@ -154,7 +154,7 @@ def discover_cmd(
     print_legal_disclaimer(console)
 
     try:
-        validate_target_network(network)
+        network = str(validate_target_network(network))
     except SecurityScopeViolationError as e:
         console.print(f"[bold red]ОШИБКА ОБЛАСТИ БЕЗОПАСНОСТИ:[/bold red] {e}")
         raise typer.Exit(code=1)
@@ -171,6 +171,12 @@ def discover_cmd(
         progress.update(task, completed=True)
 
     reporter.print_device_discovery(devices, network)
+    try:
+        path = reporter.save_discovery(devices, network)
+    except OSError as exc:
+        console.print(f"[red]Не удалось сохранить результаты поиска: {exc}[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Результаты поиска сохранены в {path}[/green]")
 
 
 @app.command("audit")
@@ -189,6 +195,9 @@ def audit_cmd(
         False,
         "--force-async",
         help="Принудительно использовать встроенный AsyncIO-сканер вместо Nmap.",
+    ),
+    udp: bool = typer.Option(
+        False, "--udp", help="Также проверить фиксированный профиль UDP через Nmap.",
     ),
     cve: bool = typer.Option(
         False,
@@ -231,9 +240,11 @@ def audit_cmd(
     port_list: List[int] = SMART_HOME_PORTS
     if ports:
         try:
-            port_list = [int(p.strip()) for p in ports.split(",") if p.strip()]
+            port_list = list(dict.fromkeys(int(p.strip()) for p in ports.split(",")))
+            if not all(1 <= port <= 65535 for port in port_list):
+                raise ValueError
         except ValueError:
-            console.print("[bold red]Ошибка:[/bold red] Порты должны быть указаны числами через запятую.")
+            console.print("[bold red]Ошибка:[/bold red] Укажите порты от 1 до 65535 через запятую.")
             raise typer.Exit(code=1)
 
     scanner = PortScanner(console=console)
@@ -250,46 +261,24 @@ def audit_cmd(
     ) as progress:
         task1 = progress.add_task(f"Сканирование портов умного дома на {ip}...", total=None)
         engine_name, open_ports = asyncio.run(
-            scanner.scan(ip, custom_ports=port_list, timeout=timeout, force_async=force_async)
+            scanner.scan(ip, custom_ports=port_list, timeout=timeout, force_async=force_async, include_udp=udp)
         )
         progress.update(task1, completed=True)
 
-    # 3. Security Analysis
-    all_vulns = []
-    tls_results = []
-    http_results = []
-
-    # Local Knowledge base matching
-    vulns_from_ports = analyzer.analyze_ports(open_ports)
-    all_vulns.extend(vulns_from_ports)
-
-    # Inspect TLS and HTTP on detected open ports
-    open_port_nums = [p.port for p in open_ports]
-
-    for p in open_ports:
-        # Check TLS on SSL-capable ports
-        if p.port in (443, 8443, 8883) or "ssl" in p.service_name.lower():
-            tls_res, tls_vulns = asyncio.run(analyzer.inspect_tls(ip, p.port))
-            tls_results.append(tls_res)
-            all_vulns.extend(tls_vulns)
-
-        # Check HTTP Security Headers
-        if p.port in (80, 8080, 5000, 443, 8443) or "http" in p.service_name.lower():
-            http_res, http_vulns = asyncio.run(analyzer.inspect_http_headers(ip, p.port))
-            http_results.append(http_res)
-            all_vulns.extend(http_vulns)
-
-        # Optional NVD lookup
-        if cve and p.product and p.version:
-            nvd_vulns = asyncio.run(analyzer.query_nvd_cve(p.product, p.version))
-            all_vulns.extend(nvd_vulns)
+    all_vulns, tls_results, http_results = asyncio.run(
+        analyzer.analyze_services(ip, open_ports, check_cve=cve)
+    )
+    if udp and "UDP недоступен" in engine_name:
+        console.print("[yellow]UDP-проверка недоступна. Для неё нужен Nmap с правами на UDP-сканирование.[/yellow]")
 
     # 4. Resolve Device Meta (Vendor, Hostname)
     dev_hostname = discoverer._resolve_hostname(ip)
     device_info = Device(
         ip=ip,
         hostname=dev_hostname,
-        vendor="Local Host / Gateway" if ip.startswith("127.") else "Local IoT Device",
+        vendor=advertised_vendor(dev_hostname, []) or (
+            "Local Host / Gateway" if ip.startswith("127.") else "Local IoT Device"
+        ),
     )
 
     # 5. Risk Calculation & Remediations
@@ -314,11 +303,15 @@ def audit_cmd(
     # 6. Render outputs
     reporter.print_audit_summary(report)
 
-    if json_path:
-        reporter.export_json(report, json_path)
-
-    if html:
-        reporter.export_html(report, html)
+    try:
+        reporter.save_audit(report)
+        if json_path:
+            reporter.export_json(report, json_path)
+        if html:
+            reporter.export_html(report, html)
+    except OSError as exc:
+        console.print(f"[red]Не удалось сохранить отчёт: {exc}[/red]")
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

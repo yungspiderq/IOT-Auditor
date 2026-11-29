@@ -3,8 +3,11 @@
 import json
 import os
 import sys
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 from jinja2 import Environment, FileSystemLoader
 from rich.console import Console
@@ -12,6 +15,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from iot_auditor.models import AuditReport, Device, RiskLevel
+from iot_auditor.resources import runtime_data_dir
 from iot_auditor.resources import template_dir as bundled_template_dir
 
 
@@ -114,13 +118,13 @@ class ReportGenerator:
                 vuln_table.add_row(
                     v.id,
                     sev_styled,
-                    f"{v.cvss_score:.1f}",
+                    f"{v.cvss_score:.1f}" if v.cvss_score else "—",
                     str(v.affected_port or "-"),
                     v.title,
                 )
             self.console.print(vuln_table)
         else:
-            self.console.print("[green]✔ Критических проблем безопасности и открытых небезопасных протоколов не выявлено.[/green]")
+            self.console.print("[green]✔ В проверенных сервисах совпадений с базой и замечаний не найдено.[/green]")
 
         # 3. Remediation Highlights
         if report.remediations:
@@ -129,6 +133,33 @@ class ReportGenerator:
                 self.console.print(f"• [bold {r.severity.color}][{r.category}][/bold {r.severity.color}] {r.title}")
                 for step in r.action_steps[:2]:
                     self.console.print(f"    [dim]{step}[/dim]")
+
+    def save_discovery(self, devices: list[Device], network: str) -> Path:
+        """Save a complete discovery result, including an empty device list."""
+        now = datetime.now(timezone.utc)
+        path = runtime_data_dir() / "reports" / "discovery" / (
+            f"{now:%Y%m%dT%H%M%SZ}_{network.replace('/', '-')}_{uuid4().hex[:12]}.json"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "network": network,
+            "timestamp": now.isoformat(),
+            "devices": [device.model_dump(mode="json") for device in devices],
+        }
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def save_audit(self, report: AuditReport) -> tuple[Path, Path]:
+        """Save JSON and HTML copies of an audit in the application data directory."""
+        now = datetime.now(timezone.utc)
+        destination = runtime_data_dir() / "reports" / "audit" / (
+            f"{now:%Y%m%dT%H%M%SZ}_{report.target_ip.replace(':', '-')}_{uuid4().hex[:12]}"
+        )
+        json_path = destination.with_name(destination.name + ".json")
+        html_path = destination.with_name(destination.name + ".html")
+        self.export_json(report, str(json_path))
+        self.export_html(report, str(html_path))
+        return json_path, html_path
 
     def export_json(self, report: AuditReport, output_path: str) -> None:
         """Export report data to JSON."""

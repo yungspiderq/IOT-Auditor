@@ -40,6 +40,33 @@ def test_calculate_risk_score_empty():
     assert level == RiskLevel.INFO
 
 
+@pytest.mark.parametrize(("product", "version", "expected"), [
+    ("OpenSSH", "8.4p1", False),
+    ("OpenSSH", "8.5p1", True),
+    ("OpenSSH", "9.7p1", True),
+    ("OpenSSH", "9.8p1", False),
+    ("OpenSSH", "", False),
+    ("Custom OpenSSH wrapper", "9.7p1", False),
+    ("nginx", "1.4.0", True),
+    ("nginx", "1.4.1", False),
+])
+def test_local_advisory_matches_product_and_version(product, version, expected):
+    port = PortScanResult(port=22, product=product, version=version)
+    findings = SecurityAnalyzer().analyze_ports([port])
+    assert any(finding.source == "local_advisory" for finding in findings) is expected
+
+
+def test_udp_exposure_requires_an_open_udp_port():
+    analyzer = SecurityAnalyzer()
+    candidates = [
+        PortScanResult(port=1900, protocol="tcp"),
+        PortScanResult(port=1900, protocol="udp", state="open|filtered"),
+    ]
+    assert not analyzer.analyze_ports(candidates)
+    findings = analyzer.analyze_ports([PortScanResult(port=1900, protocol="udp")])
+    assert [finding.id for finding in findings] == ["IOT-PORT-udp/1900"]
+
+
 @pytest.mark.asyncio
 async def test_inspect_http_headers_mock(respx_mock=None):
     """Test HTTP header evaluator logic."""
